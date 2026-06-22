@@ -44,8 +44,16 @@ contract DaoBankTest is Test {
     uint256 constant VOTER1_TOKENS = 300_000e18; // 30% of supply
     uint256 constant VOTER2_TOKENS = 200_000e18; // 20% of supply
     uint256 constant VOTER3_TOKENS = 50_000e18; // 5% of supply
-    uint256 constant BANK_FUNDING = 100 ether;
     uint256 constant WITHDRAW_AMOUNT = 30 ether;
+
+    // Token sale parameters
+    uint256 constant TOKEN_PRICE = 1000e18; // 1000 tokens per 1 ETH
+    // Total tokens reserved for public sale
+    uint256 constant SALE_RESERVE = VOTER1_TOKENS + VOTER2_TOKENS + VOTER3_TOKENS; // 550k
+    // ETH needed by each voter
+    uint256 constant VOTER1_ETH = VOTER1_TOKENS / (TOKEN_PRICE / 1 ether); // 300 ETH
+    uint256 constant VOTER2_ETH = VOTER2_TOKENS / (TOKEN_PRICE / 1 ether); // 200 ETH
+    uint256 constant VOTER3_ETH = VOTER3_TOKENS / (TOKEN_PRICE / 1 ether); // 50 ETH
 
     // Governance parameters
     uint48 constant VOTING_DELAY = 1; // 1 block
@@ -107,11 +115,14 @@ contract DaoBankTest is Test {
         // 5. Deploy Bank — Timelock is the owner (DAO controls withdrawals)
         bank = new Bank(address(timelock));
 
-        // 6. Fund the Bank with ETH
-        vm.deal(address(bank), BANK_FUNDING);
-        assertEq(bank.getBalance(), BANK_FUNDING);
+        // 6. Configure token sale: ETH purchases → Bank (DAO treasury)
+        token.setSaleConfig(address(bank), TOKEN_PRICE);
+        // Transfer sale reserve tokens to the VoteToken contract itself
+        token.transfer(address(token), SALE_RESERVE);
+        assertEq(token.balanceOf(address(token)), SALE_RESERVE);
 
-        // 7. Distribute tokens & delegate voting power
+        // 7. Distribute tokens & delegate voting power.
+        //    Voters buy tokens with ETH → ETH flows into Bank.
         _distributeTokens();
 
         // 8. Advance block so delegation checkpoints are in a past block.
@@ -120,24 +131,35 @@ contract DaoBankTest is Test {
         vm.roll(block.number + 1);
     }
 
-    /// @notice Transfer tokens to test users and delegate voting power.
+    /// @notice Transfer tokens to proposer; voters purchase tokens via buy().
     function _distributeTokens() internal {
-        // Transfer tokens from deployer to test addresses
+        // Proposer gets tokens directly from deployer (e.g., team allocation)
         token.transfer(proposer, PROPOSER_TOKENS);
-        token.transfer(voter1, VOTER1_TOKENS);
-        token.transfer(voter2, VOTER2_TOKENS);
-        token.transfer(voter3, VOTER3_TOKENS);
-
-        // Each holder delegates to themselves to activate voting power
         vm.prank(proposer);
         token.delegate(proposer);
 
+        // --- Voters purchase tokens with ETH ---
+        // Give each voter ETH, then they call buy().
+        // The ETH is forwarded to the Bank, funding the DAO treasury.
+
+        // Voter1 buys 300k tokens with 300 ETH
+        vm.deal(voter1, VOTER1_ETH);
+        vm.prank(voter1);
+        token.buy{value: VOTER1_ETH}();
         vm.prank(voter1);
         token.delegate(voter1);
 
+        // Voter2 buys 200k tokens with 200 ETH
+        vm.deal(voter2, VOTER2_ETH);
+        vm.prank(voter2);
+        token.buy{value: VOTER2_ETH}();
         vm.prank(voter2);
         token.delegate(voter2);
 
+        // Voter3 buys 50k tokens with 50 ETH
+        vm.deal(voter3, VOTER3_ETH);
+        vm.prank(voter3);
+        token.buy{value: VOTER3_ETH}();
         vm.prank(voter3);
         token.delegate(voter3);
     }
@@ -151,9 +173,10 @@ contract DaoBankTest is Test {
         assertEq(token.symbol(), "VOTE");
         assertEq(token.totalSupply(), INITIAL_SUPPLY);
 
-        // Bank — owned by Timelock
+        // Bank — funded by token purchases (550 ETH from voter buys)
+        uint256 expectedBankBalance = VOTER1_ETH + VOTER2_ETH + VOTER3_ETH;
         assertEq(bank.owner(), address(timelock));
-        assertEq(bank.getBalance(), BANK_FUNDING);
+        assertEq(bank.getBalance(), expectedBankBalance);
 
         // Gov
         assertEq(gov.votingDelay(), VOTING_DELAY);
@@ -539,8 +562,83 @@ contract DaoBankTest is Test {
     function test_BankWithdrawInsufficientBalance_Revert() public {
         // Direct call to Bank as Timelock (simulating what proposal execution does)
         // Over-withdraw should revert
+        uint256 totalBalance = bank.getBalance();
         vm.prank(address(timelock));
         vm.expectRevert("Bank: insufficient balance");
-        bank.withdraw(recipient, BANK_FUNDING + 1 ether);
+        bank.withdraw(recipient, totalBalance + 1 ether);
+    }
+
+    // ==================== Buy (ETH → Token) Tests ====================
+
+    /// @notice Verify buying tokens with ETH transfers correct amounts
+    ///         and forwards ETH to the Bank.
+    function test_BuyTokens() public {
+        // Top up the sale reserve (the setUp reserve was sold to voters 1-3)
+        token.transfer(address(token), 20_000e18);
+
+        address buyer = makeAddr("buyer");
+        uint256 buyEth = 10 ether;
+        uint256 expectedTokens = (buyEth * TOKEN_PRICE) / 1 ether; // 10,000 tokens
+
+        uint256 bankBalanceBefore = bank.getBalance();
+        uint256 reserveBefore = token.balanceOf(address(token));
+
+        vm.deal(buyer, buyEth);
+        vm.prank(buyer);
+        uint256 received = token.buy{value: buyEth}();
+
+        // Verify token amount
+        assertEq(received, expectedTokens);
+        assertEq(token.balanceOf(buyer), expectedTokens);
+        // Verify sale reserve decreased
+        assertEq(token.balanceOf(address(token)), reserveBefore - expectedTokens);
+        // Verify ETH forwarded to Bank
+        assertEq(bank.getBalance(), bankBalanceBefore + buyEth);
+    }
+
+    /// @notice Delegating after buying should activate voting power.
+    function test_BuyTokens_ThenDelegate() public {
+        // Top up the sale reserve
+        token.transfer(address(token), 10_000e18);
+
+        address buyer = makeAddr("buyer");
+        uint256 buyEth = 5 ether;
+        uint256 expectedTokens = (buyEth * TOKEN_PRICE) / 1 ether;
+
+        vm.deal(buyer, buyEth);
+        vm.prank(buyer);
+        token.buy{value: buyEth}();
+
+        // Before delegation, votes should be 0
+        assertEq(token.getVotes(buyer), 0);
+
+        // Delegate to self
+        vm.prank(buyer);
+        token.delegate(buyer);
+
+        // Advance block so checkpoint settles
+        vm.roll(block.number + 1);
+
+        assertEq(token.getVotes(buyer), expectedTokens);
+        assertEq(token.balanceOf(buyer), expectedTokens);
+    }
+
+    /// @notice Buying with 0 ETH should revert.
+    function test_BuyTokens_ZeroETH_Revert() public {
+        vm.expectRevert("Buy: must send ETH");
+        token.buy{value: 0}();
+    }
+
+    /// @notice Buying more tokens than the reserve holds should revert.
+    function test_BuyTokens_InsufficientReserve_Revert() public {
+        address whale = makeAddr("whale");
+        uint256 reserveSize = token.balanceOf(address(token));
+        // Calculate ETH needed to buy entire reserve + 1 more token
+        uint256 whaleEth = ((reserveSize + 1 ether) * 1 ether) / TOKEN_PRICE + 1 ether;
+
+        vm.deal(whale, whaleEth);
+        vm.prank(whale);
+        vm.expectRevert("Buy: insufficient reserve");
+        token.buy{value: whaleEth}();
     }
 }
