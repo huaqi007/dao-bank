@@ -5,6 +5,10 @@
 ## 系统架构
 
 ```
+用户 (Buyers)
+   │ ETH → buy() → 获得 VOTE 代币
+   │        └── ETH 自动转入 Bank
+   ▼
 代币持有者 (Voters)
    │ delegate / propose / vote
    ▼
@@ -40,7 +44,7 @@ Bank (金库合约)
 
 ### VoteToken.sol
 
-可计票的 ERC20 治理代币：
+可计票的 ERC20 治理代币，支持 ETH 购买：
 
 | 继承 | 功能 |
 |------|------|
@@ -52,6 +56,21 @@ Bank (金库合约)
 - 持有者必须调用 `delegate(address)` 委托投票权（可委托给自己）
 - 投票权重 = 委托的代币数量，每次转账自动调整
 - `getPastVotes(account, blockNumber)` 历史快照查询，防止闪电贷攻击
+
+**代币购买 (`buy()`)：**
+
+```solidity
+// 部署者一次性配置销售参数
+token.setSaleConfig(bankAddress, 1000e18);  // 1000 代币 / ETH
+
+// 部署者向代币合约转入销售储备
+token.transfer(address(token), 500_000e18);
+
+// 用户用 ETH 购买代币 → ETH 自动进入 Bank 金库
+token.buy{value: 1 ether}();  // 获得 1000 VOTE，1 ETH 进入金库
+```
+
+购买流程形成资金闭环：`用户 ETH → 代币销售 → Bank 金库 → DAO 治理分配`。
 
 ### Bank.sol
 
@@ -135,6 +154,10 @@ Pending → Active → Succeeded → Queued → Executed
 | `test_MultipleProposals` | 多提案 ID 独立递增 |
 | `test_ProposalCreation_InsufficientTokens_Revert` | 代币不足无法创建提案 |
 | `test_DoubleVote_Revert` | 同一地址重复投票被拒绝 |
+| `test_BuyTokens` | ETH 购买代币：金额、到账、ETH 转入 Bank |
+| `test_BuyTokens_ThenDelegate` | 购买后代币委托 → 投票权激活 |
+| `test_BuyTokens_ZeroETH_Revert` | 0 ETH 购买被拒绝 |
+| `test_BuyTokens_InsufficientReserve_Revert` | 购买量超过销售储备被拒绝 |
 
 ## 快速开始
 
@@ -177,6 +200,7 @@ forge script script/DeployDaoBank.s.sol --broadcast --rpc-url sepolia --verify
 | 提案门槛 | 10,000 VOTE | 发起提案最低持币量 |
 | 法定人数 | 4% | 最低投票参与率 |
 | Timelock 延迟 | 2 天 | 通过后到执行的强制等待 |
+| 代币价格 | 1000 VOTE / ETH | `setSaleConfig()` 中配置 |
 
 ## 安全设计
 
@@ -196,7 +220,7 @@ dao-bank/
 │   ├── Bank.sol              # ETH 金库 (Ownable)
 │   └── Gov.sol               # DAO 治理 (Governor 全家桶)
 ├── test/
-│   └── DaoBank.t.sol         # 11 个集成测试
+│   └── DaoBank.t.sol         # 15 个集成测试
 ├── script/
 │   └── DeployDaoBank.s.sol   # 部署脚本
 └── lib/

@@ -18,6 +18,7 @@ import {IVotes} from "@openzeppelin/contracts/governance/utils/IVotes.sol";
  *   3. Gov — governance contract using VoteToken and Timelock
  *   4. Grant Timelock roles to Gov, revoke from deployer
  *   5. Bank — Timelock as owner
+ *   6. Token sale — setSaleConfig + transfer sale reserve to VoteToken contract
  *
  * Usage:
  *   forge script script/DeployDaoBank.s.sol --broadcast --rpc-url <RPC_URL>
@@ -30,6 +31,10 @@ contract DeployDaoBank is Script {
     uint256 constant PROPOSAL_THRESHOLD = 10_000e18; // 10k tokens
     uint256 constant QUORUM_NUMERATOR = 4; // 4%
     uint256 constant TIMELOCK_MIN_DELAY = 2 days;
+
+    // Token sale
+    uint256 constant TOKEN_PRICE = 1000e18; // 1000 tokens per 1 ETH
+    uint256 constant SALE_RESERVE = 500_000e18; // 500k tokens for public sale
 
     function run() public {
         vm.startBroadcast();
@@ -82,6 +87,12 @@ contract DeployDaoBank is Script {
         Bank bank = new Bank(address(timelock));
         console.log("Bank deployed at:", address(bank));
 
+        // 6. Configure token sale: users buy VOTE with ETH → ETH enters Bank
+        token.setSaleConfig(address(bank), TOKEN_PRICE);
+        token.transfer(address(token), SALE_RESERVE);
+        console.log("Token sale configured: %s tokens at %s per ETH", SALE_RESERVE, TOKEN_PRICE);
+        console.log("Sale reserve funded: %s tokens", token.balanceOf(address(token)));
+
         vm.stopBroadcast();
 
         // --- Log Summary ---
@@ -91,6 +102,8 @@ contract DeployDaoBank is Script {
         console.log("Governor:", address(gov));
         console.log("Bank:", address(bank));
         console.log("Bank owner:", bank.owner());
+        console.log("Token price:", TOKEN_PRICE);
+        console.log("Sale reserve:", SALE_RESERVE);
         console.log("Gov proposer role on Timelock:", timelock.hasRole(proposerRole, address(gov)));
     }
 }
